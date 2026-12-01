@@ -11,24 +11,31 @@
 # -------------------------------------------------------------------- |
 
 import os
+import shutil
 import pandas as pd
 
-source_dir = os.getcwd()+'/contracts_text/'
-direction_dir = os.getcwd()+'/contracts_relevant/'
+source_dir = os.getcwd() + '/contracts_text/'
+direction_dir = os.getcwd() + '/contracts_relevant/'
 
 if not os.path.exists('contracts_relevant'):
-	os.makedirs('contracts_relevant')
+    os.makedirs('contracts_relevant')
 
 print("Loading database...")
 DB_clean_tagged = pd.read_csv('CRZ_DB_clean_text_tagged.csv', delimiter='|', dtype=str)
 total = DB_clean_tagged.shape[0]
 
 for index, row in DB_clean_tagged.iterrows():
-	percentage = index/total * 100
-	contract = str(row['ID'])
-	print(f"\r[{round(percentage,1):>5}%] Copying contract ID: {contract}", end="")
+    percentage = index / total * 100
+    contract = str(row['ID'])
+    print(f"\r[{round(percentage, 1):>5}%] Copying contract ID: {contract}", end="")
 
-	if not os.path.exists(direction_dir + contract):
-		os.makedirs(direction_dir + contract)
+    if not os.path.isdir(source_dir + contract):
+        continue
 
-	os.system('cp ' + source_dir + contract + '/* ' + direction_dir + contract)
+    os.makedirs(direction_dir + contract, exist_ok=True)
+
+    # FIX 2026: shutil instead of "cp" via shell (file names with spaces broke the copy).
+    for name in os.listdir(source_dir + contract):
+        src = os.path.join(source_dir + contract, name)
+        if os.path.isfile(src):
+            shutil.copy(src, os.path.join(direction_dir + contract, name))

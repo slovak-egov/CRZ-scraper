@@ -4,7 +4,7 @@
 # Introduces proxy server support for online actions                   |
 # Marian Tihanyi | 2021 | IDRP MIRRI                                   |
 # -------------------------------------------------------------------- |
-# Packages needed :  numpy, xml.etree.ElementTree, os                  |
+# Packages needed :  urllib                                            |
 # -------------------------------------------------------------------- |
 
 import urllib.request
@@ -42,6 +42,8 @@ def is_bad_proxy(query, type):
 
 
 # Function to add and check proxy with user input
+# FIX 2026: two branches below referenced 'use + proxy' (NameError) instead of 'use_proxy';
+# they ran when exactly one of the two proxies was reachable.
 def query_proxy():
     pxname = ""
     pxname1 = ""
@@ -96,13 +98,13 @@ def query_proxy():
         return "", ""
     else:
         if bad_proxy[0] is False and bad_proxy[1] is True:
-            if use_proxy == 'y' or use + proxy == 'Y':
+            if use_proxy == 'y' or use_proxy == 'Y':
                 return pxname1, ""
             else:
                 return "", ""
 
         elif bad_proxy [0] is True and bad_proxy[1] is False:
-            if use_proxy == 'y' or use + proxy == 'Y':
+            if use_proxy == 'y' or use_proxy == 'Y':
                 return "", pxname2
             else:
                 return "", ""

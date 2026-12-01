@@ -20,22 +20,23 @@ slovak_alphabet = 'aáäbcčdďeéfghiíjklĺľmnňoóôpqrŕsštťuúvwxyýzž'
 
 
 def parse_text(txt):
-	txt = txt.casefold()
-	wrds = []
+    # FIX 2026: the original dropped the last word of the text and produced empty
+    # strings for leading/consecutive separators.
+    txt = txt.casefold()
+    wrds = []
+    new_word = ''
 
-	new_word = ''
-	wrd = True
-	for char in txt:
-		if char in slovak_alphabet:
-			new_word = new_word + char
-			wrd = True
-		else:
-			if wrd:
-				wrds.append(new_word)
-				new_word = ''
-			wrd = False
+    for char in txt:
+        if char in slovak_alphabet:
+            new_word += char
+        elif new_word:
+            wrds.append(new_word)
+            new_word = ''
 
-	return wrds
+    if new_word:
+        wrds.append(new_word)
+
+    return wrds
 
 
 # Import standard Slovak dictionary
@@ -47,12 +48,12 @@ hunspell_english = hunspell.HunSpell(english_US + 'en_US.dic', english_US + 'en_
 
 
 def check_normal(wrd):
-	return hunspell_normal.spell(wrd) or hunspell_english.spell(wrd)
+    return hunspell_normal.spell(wrd) or hunspell_english.spell(wrd)
 
 
 # Find all text/OCR'd contracts:
 find_txt = re.compile('txt')
-working_dir = os.getcwd()+'/contracts_text/'
+working_dir = os.getcwd() + '/contracts_text/'
 dir_list = os.listdir(working_dir)
 
 print("Loading filenames...")
@@ -69,16 +70,16 @@ contracts = {}
 #
 # The dictionary contains all files with .txt extension within the contract_ID folders.
 for i, f in enumerate(dir_list):
-	percentage = i/len(dir_list) * 100
+    percentage = i / len(dir_list) * 100
 
-	if not os.path.isfile(os.path.join(working_dir, f)):
-		contracts[f] = []
+    if not os.path.isfile(os.path.join(working_dir, f)):
+        contracts[f] = []
 
-		for c in os.listdir(working_dir + f):
-			if '.txt' in c.casefold():
-				contracts[f].append(c)
+        for c in os.listdir(working_dir + f):
+            if '.txt' in c.casefold():
+                contracts[f].append(c)
 
-	print(f"\r{round(percentage,1)}%", end="")
+    print(f"\r{round(percentage, 1)}%", end="")
 
 contracts_txt = {}
 
@@ -86,11 +87,11 @@ contracts_txt = {}
 # dictionary differs from "contracts" by those txt files, which are empty (they are not
 # included in "contracts_txt"):
 for cid, fl in contracts.items():
-	contracts_txt[cid] = []
+    contracts_txt[cid] = []
 
-	for f in fl:
-		if len(find_txt.findall(f)) > 0:
-			contracts_txt[cid].append(f)
+    for f in fl:
+        if len(find_txt.findall(f)) > 0:
+            contracts_txt[cid].append(f)
 
 print("\nFilenames loading completed.")
 
@@ -101,34 +102,34 @@ i = 0
 
 # Analyse words in every text/OCR'd contract and/or supplement
 for contract, filelist in contracts_txt.items():
-	print('Analysing contract ID: ', contract, ', ', i + 1, 'out of', str(N) + ':')
+    print('Analysing contract ID: ', contract, ', ', i + 1, 'out of', str(N) + ':')
 
-	for f in filelist:
-		print('...filename:', f, end='')
+    for f in filelist:
+        print('...filename:', f, end='')
 
-		fo = open(working_dir + contract + '/' + f, 'r', encoding='utf-8')
-		lines = fo.readlines()
-		fo.close()
+        fo = open(working_dir + contract + '/' + f, 'r', encoding='utf-8')
+        lines = fo.readlines()
+        fo.close()
 
-		text = ''
+        text = ''
 
-		for line in lines:
-			text += line.casefold().replace('\n',' ')
+        for line in lines:
+            text += line.casefold().replace('\n', ' ')
 
-		del lines
+        del lines
 
-		words = parse_text(text)
-		for word in words:
-			if not check_normal(word):
-				if word in new_words:
-					new_words[word] +=1
-				else:
-					new_words[word] = 1
+        words = parse_text(text)
+        for word in words:
+            if not check_normal(word):
+                if word in new_words:
+                    new_words[word] += 1
+                else:
+                    new_words[word] = 1
 
-		print(' - number of words:', len(words), '| new words:', len(new_words))
-		N_words += len(words)
+        print(' - number of words:', len(words), '| new words:', len(new_words))
+        N_words += len(words)
 
-	i += 1
+    i += 1
 
 print('Total number of words: ', N_words)
 print('Total new words: ', len(new_words))
@@ -144,12 +145,12 @@ print('Filtered new words: ', len(sorted_new_words))
 target_dir = os.path.join(os.getcwd(), 'Dicts/sk_SK_special_with_keywords')
 
 if not os.path.exists(target_dir):
-	os.makedirs(target_dir)
+    os.makedirs(target_dir)
 
 fo = open(target_dir + '/sk_SK_special.dic', 'w', encoding='utf-8')
-fo.write(str(len(sorted_new_words))+'\n')
+fo.write(str(len(sorted_new_words)) + '\n')
 
 for word in sorted_new_words:
-	fo.write(word+'\n')
+    fo.write(word + '\n')
 
 fo.close()

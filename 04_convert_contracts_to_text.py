@@ -13,6 +13,14 @@
 # 3. calibre															|
 #	 Uses ebook-convert for conversion of docx to pdf.					|
 #    Debian flavour: # apt install calibre calibre-bin                  |
+#                                                                       |
+# 4. Conversion tools since Debian Trixie work insied liberoffice.      |
+#    in Debian: # apt install libreoffice-script-provider-python        |
+#    in Python code:                                                    |
+#       replace 'unoconv ' + contract with:                             |
+#       'libreoffice --convert-to pdf ' + contract                      |
+#                                                                       |
+# DEPRECATED since Debian Trixie:                                       |
 # 4. unoconv, libreoffice												|
 #    Used for conversion of binary ms word .doc format to pdf.			|
 #    Debian flavour: # apt install unoconv <libreoffice_packages>	    |
@@ -29,47 +37,142 @@
 # 3. Process both - very slow + "fast" textual processing (even slower)	|
 # any other key: Quit.													|
 
+# --------------------------------------------------------------------  |
+# 2026 fixes:                                                           |
+# - contract.rstrip(".docx") stripped a SET of characters, not the      |
+#   suffix ("info.docx" -> "inf"); same for fname.strip('.txt').        |
+#   File names are now built with os.path functions.                    |
+# - libreoffice --convert-to wrote the PDF into the current directory   |
+#   (no --outdir), so the next step looked for it in the wrong place.   |
+# - A single output.txt in the current directory was shared by all      |
+#   files: when pdftotext failed, the previous file's text was used     |
+#   (or the script crashed). Each file now gets its own temporary file. |
+# - Converted Word documents were saved as PDF content under the        |
+#   original .docx/.doc name. They are now saved as "<name>.docx.pdf"   |
+#   with the text in "<name>.docx.pdf.txt".                             |
+# - Shell commands are run with argument lists (no quoting problems     |
+#   with spaces or special characters in file names).                   |
+# - The starting-number prompt looped forever on an out-of-range value. |
+# - Duplicate checks use a set instead of a list (O(1) lookups).        |
+# --------------------------------------------------------------------  |
+
 import os
 import re
 import ast
-import pandas as pd
+import shutil
+import tempfile
 import subprocess
+import pandas as pd
 
 # There are duplicates of the same contracts uploaded to the CRZ database.
 # That's why a control DB is implemented to prevent duplicate processing
 # of the same contracts:
-control_db = []
-contracts = []
+control_db = set()
 process_level = 0
-ms_word = 0
-
-find_number = re.compile(r'\d+')
-FNULL = open(os.devnull, 'w')
 
 
 # Sorting function for processed files:
 def natural_sort(l_text):
-	convert = lambda text: int(text) if text.isdigit() else text.lower()
-	alphanum_key = lambda key: [convert(c) for c in re.split('([0-9]+)', key)]
-	return sorted(l_text, key=alphanum_key)
+    convert = lambda text: int(text) if text.isdigit() else text.lower()
+    alphanum_key = lambda key: [convert(c) for c in re.split('([0-9]+)', key)]
+    return sorted(l_text, key=alphanum_key)
+
+
+def run(cmd):
+    # Runs an external tool quietly, returns its exit code (127 if the tool is missing).
+    try:
+        return subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    except FileNotFoundError:
+        print(f"\t - ERROR: '{cmd[0]}' is not installed.")
+        return 127
+
+
+def convert_word_to_pdf(src, kind):
+    # Converts .docx / .doc to "<original name>.pdf" next to the source. Returns the PDF path or None.
+    out_pdf = src + '.pdf'
+
+    if os.path.exists(out_pdf):
+        os.remove(out_pdf)
+
+    if kind == 'docx':
+        run(['ebook-convert', src, out_pdf])
+
+    if not os.path.exists(out_pdf):
+        # libreoffice names the output "<stem>.pdf" inside --outdir, so convert in a temp dir and rename.
+        # Since Debian 13 Trixie, unoconv is no longer supported, but thanks to the package
+        # libreoffice-script-provider-python, conversion is possible directly using libreoffice.
+        tmp = tempfile.mkdtemp(prefix='crz_lo_')
+        run(['libreoffice', '--headless', '--convert-to', 'pdf', '--outdir', tmp, src])
+        produced = os.path.join(tmp, os.path.splitext(os.path.basename(src))[0] + '.pdf')
+
+        if os.path.exists(produced):
+            shutil.move(produced, out_pdf)
+
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    return out_pdf if os.path.exists(out_pdf) else None
+
+
+def extract_text(pdf):
+    # Direct text extraction (poppler-utils). Returns the text, or None if pdftotext failed.
+    fd, tmp_txt = tempfile.mkstemp(prefix='crz_', suffix='.txt')
+    os.close(fd)
+
+    try:
+        if run(['pdftotext', '-q', pdf, tmp_txt]) != 0:
+            return None
+
+        with open(tmp_txt, 'r', encoding='utf-8', errors='replace') as fo:
+            return fo.read()
+    finally:
+        if os.path.exists(tmp_txt):
+            os.remove(tmp_txt)
+
+
+def ocr_pdf(pdf):
+    # Renders pages to PNG (pdftoppm) and OCRs them with tesseract. Returns the text.
+    tmp = tempfile.mkdtemp(prefix='crz_ocr_')
+
+    try:
+        print("\t\t 1. Creating PNG images from particular pages, please wait...")
+        run(['pdftoppm', '-q', '-png', '-r', '350', '-gray', pdf, os.path.join(tmp, 'page')])
+        print("\t\t    ...finished creating images.")
+
+        pages = natural_sort([f for f in os.listdir(tmp) if f.endswith('.png')])
+
+        print("\t\t 2. Performing OCR...")
+        text = ''
+
+        for p, page in enumerate(pages):
+            print('\t\t    ...on page:', p + 1, 'of', len(pages))
+            out_base = os.path.join(tmp, 'ocr_out')
+            run(['tesseract', os.path.join(tmp, page), out_base, '-l', 'eng+ces+slk'])
+
+            if os.path.exists(out_base + '.txt'):
+                with open(out_base + '.txt', 'r', encoding='utf-8', errors='replace') as fo:
+                    text += fo.read()
+                os.remove(out_base + '.txt')
+
+        return text
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 if not os.path.exists('contracts_text'):
-	os.makedirs('contracts_text')
+    os.makedirs('contracts_text')
 
 # Source dir:
-raw_dir = os.getcwd()+'/contracts/'
+raw_dir = os.path.join(os.getcwd(), 'contracts')
 
 # Destination dir:
-text_dir = os.getcwd()+'/contracts_text/'
+text_dir = os.path.join(os.getcwd(), 'contracts_text')
 
-DB_clean = pd.read_csv(os.getcwd() + '/CRZ_DB_clean.csv', delimiter='|', dtype=str)
+DB_clean = pd.read_csv(os.path.join(os.getcwd(), 'CRZ_DB_clean.csv'), delimiter='|', dtype=str)
 number_of_contracts = DB_clean.shape[0]
 
-j = 0
-k = 0
 textual = 0
 scanned = 0
+failed = 0
 
 # Explanation of the following options presented to the user.
 #
@@ -114,313 +217,170 @@ print("\t[3] (1+2)  Process both textual and scanned contracts")
 print("\t[Any other key, e.g. 'Q'] Quit the process now")
 answer = input("Your choice: ")
 
-if answer == '1' or answer == '2' or answer == '3':
-	process_level = int(answer)
+if answer in ('1', '2', '3'):
+    process_level = int(answer)
 
 print(f"Totally {number_of_contracts} available.")
 
 if process_level > 0:
-	start = input(f"Please enter starting number: ")
-
-	proceed = False
-
-	if start.isnumeric() is True:
-		while proceed is False:
-			if 0 <= int(start) <= number_of_contracts:
-				proceed = True
-			else:
-				print(f"Invalid entry. Please enter number between 0 and {number_of_contracts}.")
-
-	dirpath = os.listdir(raw_dir)  # List all contract dirs, which are IDs
-
-	# Read IDs of contracts, excluding duplicates and contracts not having any attachment files:
-	for i in range(int(start), number_of_contracts):
-		attachments = ast.literal_eval(DB_clean.iloc[i, 20])
-
-		contract_name = str(DB_clean.iloc[i, 1])
-		contract_display_name = contract_name.strip()[:50] + "..." if len(contract_name) > 50 else contract_name
-		contract_ID = str(DB_clean.iloc[i, 2])
-
-		percentage = round(i/number_of_contracts*100, 1)
-
-		# We need to have some attachments to proceed:
-		if attachments:
-			# The contract must not be a duplicate:
-			if [contract_name, contract_ID] not in control_db:
-				print(f"[{percentage:>5}%][t: {textual:>5}/s: {scanned:>5}] Processing contract ID: {contract_ID}, name: {contract_display_name}")
-
-				# Update control DB for future checks for duplicates:
-				control_db.append([])  # Add a new sublist into the control list
-				control_db[j].append(contract_name)  # Add contract name to the sublist
-				control_db[j].append(contract_ID)    # Add ID to the sublist
-
-				# If a contract with such ID is downloaded to the disk, we enter
-				# the corresponding directory / folder:
-				if control_db[j][1] in dirpath:
-					# Save the complete path to the contract folder:
-					contract_dir = raw_dir + control_db[j][1]
-
-					# If the folder contains anything, we can parse it:
-					if os.listdir(contract_dir):
-						listed_dir = os.listdir(contract_dir)
-						listed_dir_lower_case = [item.casefold() for item in listed_dir]
-
-						# Clean up any mess from former processing - delete files with any other
-						# extension than pdf. Also keep files without extension and dirs. ,
-						# if there are pdf files created from extension-less pdfs with the same name,
-						# we should delete them despite the fact the processing changing extensions
-						# does not make copies (but user might).
-						for fl in listed_dir:
-							if os.path.exists(contract_dir + '/' + fl) and (fl[-4:].casefold() == '.txt' or fl[-4:].casefold() == '.png'):
-								try:
-									os.system("rm " + contract_dir + '/' + fl)
-
-								except Exception as e:
-									print(repr(e))
-									pass
-
-							elif os.path.exists(contract_dir + '/' + fl) and fl[-4] != '.' and fl[-3:].casefold() != 'pdf':
-								if fl.casefold() + '.pdf' in listed_dir_lower_case:
-									try:
-										f_name = listed_dir[listed_dir_lower_case.index(fl.casefold() + '.pdf')]
-										os.system('rm ' + contract_dir + '/' + f_name)
-
-									except Exception as e:
-										print(repr(e))
-										pass
-
-						# In case any files were deleted, we need to reload the source dir and the total number
-						# of files in the folder:
-						listed_dir = os.listdir(contract_dir)
-						total_files = len(listed_dir)
-						fcount = 0
-
-						# The following loop goes through files within the contract_ID (listed_dir) folder, doing
-						# the following set of actions:
-						# 1. If there are files lacking PDF extension, they are "corrected". Extensive testing
-						# 	 proved that absolute majority (e.g.99.9%) of files are PDF files regardless of
-						# 	 whether they have extension or not. Other file types usually have their extension.
-						# 3. PDFs are opened, trying to extract text directly.
-						# 4. If the text is extractable, the file is treated as textual.
-						# 	 If not, the file is treated as a scanned document.
-						# 5. Depending on user choice made at the very beginning of the script,
-						# 	 the files are appropriately handled with (either skipped or processed).
-						# 6. If particular option is enabled, the text is either directly extracted from the PDF
-						# 	 and saved as TXT file, or the PDF is OCR'd and that text is saved as TXT file.
-						while fcount < total_files:
-							ms_word = 0
-
-							if os.path.isfile(contract_dir + '/' + listed_dir[fcount]):
-								f = listed_dir[fcount]
-
-								print(f"\tProcessing file {fcount + 1} of {total_files}: {f}")
-
-								# If the file is not a PDF, we have to proceed accordingly.
-								# 1. Check if it is not a .docx or a .doc file, which can be read
-								# 2. If there is no extension, those are PDFs, but the extension
-								#    is missing.
-								if f[-4:].casefold() != '.pdf':
-									if f[-5:].casefold() == '.docx':
-										ms_word = 1
+    while True:
+        start = input(f"Please enter starting number (0 for the first one, max {number_of_contracts - 1}): ")
 
-									elif f[-4:].casefold() == '.doc':
-										ms_word = 2
+        if start.isnumeric() and 0 <= int(start) < number_of_contracts:
+            start = int(start)
+            break
 
-									else:
-										print(f"\t - {f}: invalid extension, changing to {f}.pdf...")
+        print(f"Invalid entry. Please enter number between 0 and {number_of_contracts - 1}.")
 
-										os.system('mv ' + contract_dir + '/' + f + ' ' + contract_dir + '/' + f + '.pdf')
-										f += '.pdf'
+    dirpath = set(os.listdir(raw_dir))  # All contract dirs, which are IDs
 
+    # Read IDs of contracts, excluding duplicates and contracts not having any attachment files:
+    for i in range(start, number_of_contracts):
+        attachments = ast.literal_eval(DB_clean.iloc[i, 20])
 
-								contracts.append(contract_dir + '/' + f)
-								contract = contracts[k]
+        contract_name = str(DB_clean.iloc[i, 1])
+        contract_display_name = contract_name.strip()[:50] + "..." if len(contract_name) > 50 else contract_name
+        contract_ID = str(DB_clean.iloc[i, 2])
 
-								operstrlist = contract.split("/")
+        percentage = round(i / number_of_contracts * 100, 1)
+        status = f"[{percentage:>5}%][t: {textual:>5}/s: {scanned:>5}/f: {failed:>4}]"
 
-								# Particular contracts are saved in folders equalling their ID in the contracts_text directory.
-								target_id_dir = operstrlist[len(operstrlist) - 2]
+        # We need to have some attachments to proceed:
+        if not attachments:
+            print(f"{status} Skipping contract with no attachments, no. {i}, ID: {contract_ID}, name: {contract_display_name}")
+            continue
 
-								# Clean name of the contract, without path:
-								bare_name = operstrlist[len(operstrlist) - 1]
+        # The contract must not be a duplicate:
+        if (contract_name, contract_ID) in control_db:
+            print(f"{status} Skipping duplicate contract, no. {i}, ID: {contract_ID}, name: {contract_display_name}")
+            continue
 
-								print("\t - Analysing document...")
+        control_db.add((contract_name, contract_ID))
+        print(f"{status} Processing contract ID: {contract_ID}, name: {contract_display_name}")
 
-								if ms_word == 1:
-									print("\t - This is a MS Word XML format file. We need to convert it to pdf first...")
-									os.system('ebook-convert ' + contract + ' ' + contract.rstrip(".docx") + '.pdf > /dev/null')
-									contract = contract.rstrip(".docx") + ".pdf"
+        # If a contract with such ID is not downloaded to the disk, there is nothing to do:
+        if contract_ID not in dirpath:
+            print("\tNot found.")
+            continue
 
-								elif ms_word == 2:
-									print("\t - This is a MS Word binary file. We need to convert it to pdf first...")
-									os.system('unoconv ' + contract)
-									contract = contract.rstrip(".docx") + ".pdf"
+        contract_dir = os.path.join(raw_dir, contract_ID)
 
-								# Take any of the PDF files in the folder and try to convert it to text
-								# not using OCR (but just extracting text from the corresponding fields
-								# of the PDF format).
-								# The pdftotext and pdftoppm commands belong to the poppler-utils package, documentation:
-								# https://www.mankier.com/package/poppler-utils
-								# Installation in Debian linux: # apt install poppler-utils
-								os.system('pdftotext -q ' + contract + ' output.txt')
+        if not os.listdir(contract_dir):
+            print(f"{status} Skipping nonexistent contract, no. {i}, ID: {contract_ID}, name: {contract_display_name}")
+            continue
 
-								check_file = 0
-
-								# File containing detected text:
-								fo = open('output.txt', 'r', encoding='utf8')
-								lines = fo.readlines()
-								fo.close()
+        # Clean up any mess from former processing - delete txt/png leftovers. If there is
+        # an extension-less file and a "<same name>.pdf" copy of it, the copy is deleted
+        # (the extension-less original is renamed again below).
+        listed_dir = os.listdir(contract_dir)
+        listed_dir_lower_case = [item.casefold() for item in listed_dir]
 
-								file = ''
-								for line in lines:
-									file += line
-
-								del lines
+        for fl in listed_dir:
+            full = os.path.join(contract_dir, fl)
+            ext = os.path.splitext(fl)[1].casefold()
 
-								check_file = re.sub(r'\s+', '', file, flags=re.UNICODE)
-
-								# If the extracted text is longer than 0 characters, the PDF is "textual":
-								if len(check_file) > 0:
-									if process_level == 1 or process_level == 3:
-										if not os.path.exists(text_dir + target_id_dir):
-											os.system("mkdir " + text_dir + target_id_dir)
+            if os.path.isfile(full) and ext in ('.txt', '.png'):
+                os.remove(full)
 
-										# Such a file is copied into the contracts_text folder.
-										# Here the original "move" command was replaced with "copy", which does not
-										# destroy original file source. Any possible debug was difficult after
-										# the files have been moved.
-										if ms_word == 0:
-											print("\t - This is a textual document. Direct extraction of text successful.")
+            elif os.path.isfile(full) and ext == '' and fl.casefold() + '.pdf' in listed_dir_lower_case:
+                os.remove(os.path.join(contract_dir, listed_dir[listed_dir_lower_case.index(fl.casefold() + '.pdf')]))
 
-										print(f"\t - Saving source document into the target folder as {text_dir}{target_id_dir}/{bare_name}")
-										print(f"\t - Saving generated text document as {text_dir}{target_id_dir}/{bare_name}.txt")
-										os.system('cp ' + contract + ' ' + text_dir + target_id_dir + '/' + bare_name)
-										os.system('mv output.txt ' + text_dir + target_id_dir + '/' + bare_name + '.txt')
+        # The following loop goes through files within the contract_ID folder:
+        # 1. Files lacking an extension are renamed to .pdf (extensive testing proved that
+        #    the absolute majority of them are PDF files).
+        # 2. Word documents are converted to PDF first.
+        # 3. Text is extracted directly if possible ("textual"), otherwise the PDF is OCR'd
+        #    ("scanned"), depending on the user's choice above.
+        target_id_dir = os.path.join(text_dir, contract_ID)
 
-										# This counts textual contracts:
-										textual += 1
-									else:
-										print("\t - This is a textual document. Skipping on user request.")
-
-								# If the extracted text has zero length, the file is a scanned document.
-								# PNG pictures are created from particular PDF pages and OCR processing is applied..
-								else:
-									if process_level == 2 or process_level == 3:
-										if ms_word == 0:
-											print("\t - This is a scanned document, OCR processing required.")
-										else:
-											print("\t - The document does not contain any text, just images. OCR processing required.")
-
-										# If the PDF cannot be processed as textual, it's time to OCR its contents.
-										# First, we convert it to PNG images (count matching total number of pages).
-										# (Unfortunately, there is no way of monitoring the progress).
-										print("\t\t 1. Creating PNG images from particular pages, please wait...")
-										retcode = subprocess.call('pdftoppm -q -png -r 350 -gray ' + os.path.join(contract) + ' ' + os.path.join(contract_dir, 'output'), stdout=FNULL, stderr=subprocess.STDOUT, shell=True)
+        for f in sorted(os.listdir(contract_dir)):
+            source = os.path.join(contract_dir, f)
 
-										print("\t\t    ...finished creating images.")
-
-										output_files = []
-
-										for f in os.listdir(contract_dir):
-											if os.path.isfile(os.path.join(contract_dir, f)) and 'output' in f and '.txt' not in f:
-												output_files.append(f)
-
-										output_files = natural_sort(output_files)
-
-										print("\t\t 2. Performing OCR...")
-
-										# Perform OCR on generated images, using Tesseract, documentation: https://man.cx/tesseract(1)
-										# Installation in Debian linux: # apt install tesseract-ocr-all
-										text = ''
-
-										for p, page in enumerate(output_files):
-											print('\t\t    ...on page:', p + 1, 'of', len(output_files))
-											retcode = subprocess.call('tesseract ' + os.path.join(contract_dir, page) + ' ' + os.path.join(contract_dir, 'output') + ' -l eng+ces+slk', stdout=FNULL, stderr=subprocess.STDOUT, shell=True)
-											fo = open(os.path.join(contract_dir, 'output.txt'), 'r', encoding='utf-8')
-											lines = fo.readlines()
-											fo.close()
-
-											for line in lines:
-												text += line
-
-										path_exists = False
-
-										# Target directory in contracts_text folder might or might not exist,
-										# depending whether there already was or was not any textual document
-										# associated with the particular contract ID.
-										if not os.path.exists(text_dir + target_id_dir):
-											os.makedirs(text_dir + target_id_dir)
-										else:
-											path_exists = True
-
-										fname = ""
-
-										# If there are any txt files from former processing, we delete them first.
-										# We take any name we find, add txt extension to it, because that is the
-										# method of creating txt files from pdf files (only adding extension).
-										if '.txt' not in bare_name.casefold():
-											fname = bare_name + '.txt'
-										else:
-											fname = bare_name
-
-										if path_exists is True:
-											t = 0
-
-											# If the guessed txt file exists, we should delete it before creating new one:
-											if os.path.exists(text_dir + target_id_dir + '/' + fname):
-												os.system('rm ' + text_dir + target_id_dir + '/' + fname)
-
-											# Furthermore, if there were multiple text files, which are created with an underscore and a number,
-											# they should be deleted too.
-											while os.path.exists(text_dir + target_id_dir + '/' + fname.strip('.txt') + '_' + str(t) + '.txt') and t < 10000:
-												os.system('rm ' + text_dir + target_id_dir + '/' + fname.strip('.txt') + '_' + str(t) + '.txt')
-												t += 1
-
-										print("\t - OCR process successful.")
-										print(f"\t - Saving source document into the target folder as {text_dir}{target_id_dir}/{bare_name}")
-										print(f"\t - Saving generated text document as {text_dir}{target_id_dir}/{fname}")
-
-										# PDF file:
-										os.system('cp ' + contract + ' ' + text_dir + target_id_dir + '/' + bare_name)
-
-										# New text file to hold the OCR'd text:
-										fo = open(os.path.join(text_dir, target_id_dir, fname), 'w', encoding='utf-8')
-										fo.write(text)
-										fo.close()
-
-										# This counts scanned contracts:
-										scanned += 1
-
-										# Delete temporary files
-										try:
-											os.system('rm ' + os.path.join(contract_dir, 'output*'))
-
-										except:
-											fcount += 1
-											k += 1
-											pass
-									else:
-										print("\t - This is a scanned document. Skipping on user request.")
-
-								if ms_word > 0:
-									os.system('rm ' + contract)
-
-								k += 1
-
-							# fcount works with all items in a directory, e.g. dirs included, hence is outside "if os.path.isfile():"
-							fcount += 1
-					else:
-						print(f"[{percentage:>5}%][t: {textual:>5}/s: {scanned:>5}] Skipping nonexistent contract, no. {i}, ID: {contract_ID}, name: {contract_display_name}")
-
-					# j += 1
-				else:
-					print("\tNot found.")
-
-				j += 1
-			else:
-				print(f"[{percentage:>5}%][t: {textual:>5}/s: {scanned:>5}] Skipping duplicate contract, no. {i}, ID: {contract_ID}, name: {contract_display_name}")
-		else:
-			print(f"[{percentage:>5}%][t: {textual:>5}/s: {scanned:>5}] Skipping contract with no attachments, no. {i}, ID: {contract_ID}, name: {contract_display_name}")
+            if not os.path.isfile(source):
+                continue
+
+            print(f"\tProcessing file: {f}")
+
+            ext = os.path.splitext(f)[1].casefold()
+            word_kind = {'.docx': 'docx', '.doc': 'doc'}.get(ext)
+            pdf = source
+
+            if word_kind is None and ext != '.pdf':
+                renamed = source + '.pdf'
+                print(f"\t - {f}: invalid extension, changing to {f}.pdf...")
+                os.rename(source, renamed)
+                pdf = renamed
+
+            if word_kind is not None:
+                print(f"\t - This is a MS Word ({word_kind}) file. We need to convert it to pdf first...")
+                pdf = convert_word_to_pdf(source, word_kind)
+
+                if pdf is None:
+                    print("\t - ERROR: conversion to PDF failed, skipping file.")
+                    failed += 1
+                    continue
+
+            bare_name = os.path.basename(pdf)
+            txt_name = bare_name + '.txt'
+
+            print("\t - Analysing document...")
+            text = extract_text(pdf)
+
+            if text is None:
+                print("\t - ERROR: pdftotext could not read the file (corrupt or encrypted?), skipping.")
+                failed += 1
+
+            # If the extracted text contains any non-whitespace characters, the PDF is "textual":
+            elif re.sub(r'\s+', '', text, flags=re.UNICODE):
+                if process_level in (1, 3):
+                    os.makedirs(target_id_dir, exist_ok=True)
+
+                    if word_kind is None:
+                        print("\t - This is a textual document. Direct extraction of text successful.")
+
+                    print(f"\t - Saving source document into the target folder as {target_id_dir}/{bare_name}")
+                    print(f"\t - Saving generated text document as {target_id_dir}/{txt_name}")
+
+                    # Copy, not move: the original source stays intact for debugging.
+                    shutil.copy(pdf, os.path.join(target_id_dir, bare_name))
+
+                    with open(os.path.join(target_id_dir, txt_name), 'w', encoding='utf-8') as fo:
+                        fo.write(text)
+
+                    textual += 1
+                else:
+                    print("\t - This is a textual document. Skipping on user request.")
+
+            # No text at all - a scanned document, OCR is applied:
+            else:
+                if process_level in (2, 3):
+                    if word_kind is None:
+                        print("\t - This is a scanned document, OCR processing required.")
+                    else:
+                        print("\t - The document does not contain any text, just images. OCR processing required.")
+
+                    text = ocr_pdf(pdf)
+
+                    os.makedirs(target_id_dir, exist_ok=True)
+
+                    print("\t - OCR process successful.")
+                    print(f"\t - Saving source document into the target folder as {target_id_dir}/{bare_name}")
+                    print(f"\t - Saving generated text document as {target_id_dir}/{txt_name}")
+
+                    shutil.copy(pdf, os.path.join(target_id_dir, bare_name))
+
+                    with open(os.path.join(target_id_dir, txt_name), 'w', encoding='utf-8') as fo:
+                        fo.write(text)
+
+                    scanned += 1
+                else:
+                    print("\t - This is a scanned document. Skipping on user request.")
+
+            # The converted PDF is not kept in the raw folder (the original Word file is):
+            if word_kind is not None and pdf and os.path.exists(pdf):
+                os.remove(pdf)
+
+    print(f"Finished: textual {textual}, scanned {scanned}, failed {failed}.")
 
 else:
-	print("Quitting...")
+    print("Quitting...")

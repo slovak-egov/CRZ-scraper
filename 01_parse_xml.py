@@ -1,208 +1,301 @@
 # Matej Badin | UHP | 2019                                              |
-# Marian Tihanyi | IDRP | 2021											|
+# Marian Tihanyi | IDRP | 2021                                          |
+# 2026 rework: tag-based parsing instead of positional indexing.        |
 # --------------------------------------------------------------------  |
-# Packages needed :  numpy, xml.etree.ElementTree, os                   |
+# Packages needed :  lxml, pandas, os, json, shutil, collections, sys   |
 # --------------------------------------------------------------------  |
 # Parsing downloaded data from CRZ GOV obtained by download_dump script |
+#                                                                       |
+# Why the rework:                                                       |
+# The original code flattened each <zmluva> element depth-first and     |
+# took fields by position (result_list[5] = name, [2] = ID, ...). One   |
+# missing or added optional element shifted every following field       |
+# without any error. Only the first two attachments were read.          |
+#                                                                       |
+# How it works now:                                                     |
+# 1. Calibration: the historical positions (POSITIONAL_FIELDS) are      |
+#    applied to a sample of contracts and, for every field, the most    |
+#    common (tag, occurrence) pair at that position is taken. The       |
+#    result is saved to xml_field_map.json - check it once, edit it by  |
+#    hand if needed. If the file exists, it is used as is (delete it or |
+#    run with --recalibrate to rebuild it).                             |
+# 2. Parsing: every field is looked up by its tag name (and occurrence  |
+#    number, for tags used more than once), so missing optional         |
+#    elements no longer shift the other fields.                         |
+# 3. All <priloha> elements are read, not just the first two.           |
+#    The Prilohy cell keeps the 2021 list format, so 02/03/04 still     |
+#    work unchanged:                                                    |
+#    [ID, name, (additional file, size, link), date, file, size, link]  |
+#    repeated for every attachment.                                     |
+# 4. Parse errors no longer stop the run with input(); they are logged  |
+#    to parse_errors.log and the file is copied to Corrupted_XML_files. |
+# --------------------------------------------------------------------  |
 
 import os
-import xml.etree.cElementTree as ET
-from lxml import etree
-import numpy as np
+import sys
+import json
+import shutil
+from collections import Counter
+
 import pandas as pd
+from lxml import etree
 
 et_parser = etree.XMLParser(encoding='utf-8', recover=True)
 
-working_dir = os.getcwd() + '/CRZ_DB/'
+working_dir = os.path.join(os.getcwd(), 'CRZ_DB')
+corrupted_dir = os.path.join(os.getcwd(), 'Corrupted_XML_files')
+os.makedirs(corrupted_dir, exist_ok=True)
 
-if not os.path.exists(os.getcwd() + '/Corrupted_XML_files'):
-    os.system('mkdir ' + os.getcwd() + '/Corrupted_XML_files')
+MAP_FILE = 'xml_field_map.json'
+ATT_LINK_PREFIX = 'https://www.crz.gov.sk/data/att/'
+ATTACHMENT_TAG = 'priloha'
+CALIBRATION_SAMPLE = 5000
 
-corrupted_dir = os.getcwd()+'/Corrupted_XML_files/'
+# Positions used by the 2019/2021 code in the depth-first flattening of one <zmluva>
+# (index 0 is <zmluva> itself). Only used for calibration.
+POSITIONAL_FIELDS = {
+    'Nazov': 5,
+    'ID': 2,
+    'Inner-ID': 1,
+    'Objednavatel_ICO': 21,
+    'Objednavatel': 3,
+    'Objednavatel_adresa': 22,
+    'Dodavatel_ICO': 14,
+    'Dodavatel': 4,
+    'Dodavatel_adresa': 20,
+    'Datum_zverejnenia': 13,
+    'Datum_podpisu': 25,
+    'Datum_platnosti': 7,
+    'Datum_ucinnosti': 6,
+    'Posledna_zmena': 17,
+    'Cena_konecna': 9,
+    'Cena_podpisana': 8,
+    'Rezort': 12,
+    'Typ': 24,
+    'Stav': 15,
+}
 
-# Folders might sometimes appear in the CRZ_DB directory, so filter for files is adequate:
-files = [f for f in sorted(os.listdir(working_dir)) if os.path.isfile(os.path.join(working_dir, f))]
+# Positions of the children of one <priloha> element, as used by the 2021 code.
+POSITIONAL_ATTACHMENT_FIELDS = {
+    'id': 0,
+    'name': 1,
+    'file': 2,
+    'size': 3,
+    'file_additional': 4,
+    'size_additional': 5,
+    'date': 6,
+}
 
-table = []
-result_list = []
-
-def operation(node):
-    # """Just a sample function that prints the tag of a node."""
-    result_list.append([node.tag, node.text])
+header = ['Index', 'Nazov', 'ID', 'Inner-ID', 'Objednavatel_ICO', 'Objednavatel', 'Objednavatel_adresa',
+          'Dodavatel_ICO', 'Dodavatel', 'Dodavatel_adresa',
+          'Datum_zverejnenia', 'Datum_podpisu', 'Datum_platnosti', 'Datum_ucinnosti', 'Posledna_zmena',
+          'Cena_konecna', 'Cena_podpisana', 'Rezort', 'Typ', 'Stav', 'Prilohy', 'Dodatky']
 
 
-def recur_node(node, f):
-    # """Applies function f on given node and goes down recursively to its
-    #   children.
+def local_tag(element):
+    return etree.QName(element).localname
 
-    #   Keyword arguments:
-    #   node - the root node
-    #   f - function to be applied on node and its children
 
-    # """
-    if node is not None:
-        f(node)
-        for item in list(node):
-            recur_node(item, f)
+def elements_in_order(node):
+    # Depth-first list of elements (comments and processing instructions excluded).
+    return [el for el in node.iter(etree.Element)]
+
+
+def keyed(elements):
+    # Returns a list of (tag, occurrence) keys aligned with the given elements.
+    # occurrence = how many elements with the same tag came before this one.
+    seen = Counter()
+    keys = []
+    for el in elements:
+        tag = local_tag(el)
+        keys.append((tag, seen[tag]))
+        seen[tag] += 1
+    return keys
+
+
+def clean_text(text):
+    if text is None:
+        return None
+    return ' '.join(text.split())
+
+
+def xml_files():
+    return [f for f in sorted(os.listdir(working_dir)) if os.path.isfile(os.path.join(working_dir, f))]
+
+
+def calibrate(files):
+    field_votes = {field: Counter() for field in POSITIONAL_FIELDS}
+    att_votes = {field: Counter() for field in POSITIONAL_ATTACHMENT_FIELDS}
+    sampled = 0
+
+    for fl in files:
+        try:
+            root = etree.parse(os.path.join(working_dir, fl), et_parser).getroot()
+        except Exception:
+            continue
+
+        if root is None:
+            continue
+
+        for contract in root:
+            if not isinstance(contract.tag, str):
+                continue
+
+            keys = keyed(elements_in_order(contract))
+
+            if len(keys) > max(POSITIONAL_FIELDS.values()):
+                for field, pos in POSITIONAL_FIELDS.items():
+                    field_votes[field][keys[pos]] += 1
+                sampled += 1
+
+            for att in contract.iter(ATTACHMENT_TAG):
+                att_keys = keyed([el for el in att if isinstance(el.tag, str)])
+                if len(att_keys) > max(POSITIONAL_ATTACHMENT_FIELDS.values()):
+                    for field, pos in POSITIONAL_ATTACHMENT_FIELDS.items():
+                        att_votes[field][att_keys[pos]] += 1
+
+            if sampled >= CALIBRATION_SAMPLE:
+                break
+
+        if sampled >= CALIBRATION_SAMPLE:
+            break
+
+    if sampled == 0:
+        sys.exit('Calibration failed: no complete contract found in CRZ_DB.')
+
+    def resolve(votes):
+        result = {}
+        for field, counter in votes.items():
+            if counter:
+                (tag, occ), count = counter.most_common(1)[0]
+                total = sum(counter.values())
+                result[field] = {'tag': tag, 'occurrence': occ, 'agreement': round(count / total, 3)}
+            else:
+                result[field] = None
+        return result
+
+    mapping = {'sample_size': sampled,
+               'contract': resolve(field_votes),
+               'attachment': resolve(att_votes)}
+
+    with open(MAP_FILE, 'w', encoding='utf-8') as fo:
+        json.dump(mapping, fo, ensure_ascii=False, indent=2)
+
+    return mapping
+
+
+def print_mapping(mapping):
+    print(f"Field map (from {MAP_FILE}, sample of {mapping.get('sample_size', '?')} contracts):")
+    for section in ('contract', 'attachment'):
+        for field, spec in mapping[section].items():
+            if spec is None:
+                print(f"  {section:>10}.{field:<22} -> NOT FOUND")
+            else:
+                warn = '  <-- low agreement, check' if spec.get('agreement', 1) < 0.9 else ''
+                print(f"  {section:>10}.{field:<22} -> <{spec['tag']}> #{spec['occurrence']}"
+                      f"  ({spec.get('agreement', '-')}){warn}")
+
+
+def lookup(index, spec):
+    if spec is None:
+        return None
+    el = index.get((spec['tag'], spec['occurrence']))
+    return None if el is None else el.text
+
+
+def parse_attachments(contract, att_map):
+    result = []
+
+    for att in contract.iter(ATTACHMENT_TAG):
+        children = [el for el in att if isinstance(el.tag, str)]
+        index = dict(zip(keyed(children), children))
+
+        def get(field):
+            return clean_text(lookup(index, att_map.get(field)))
+
+        def to_int(value):
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return 0
+
+        att_id = get('id')
+        name = get('name')
+        file_base = get('file')
+        size_base = get('size')
+        file_add = get('file_additional')
+        size_add = get('size_additional')
+        date = get('date')
+
+        if att_id is not None:
+            result.append(att_id)
+
+        result.append(name if name is not None else '')
+
+        if file_add:
+            result.append(file_add)
+            result.append(to_int(size_add))
+            result.append(ATT_LINK_PREFIX + file_add)
+
+        if date is not None:
+            result.append(date)
+
+        if file_base and size_base is not None:
+            result.append(file_base)
+            result.append(to_int(size_base))
+            result.append(ATT_LINK_PREFIX + file_base)
+
+    return result
+
+
+def main():
+    files = xml_files()
+
+    if not os.path.exists(MAP_FILE) or '--recalibrate' in sys.argv:
+        print('Calibrating XML field map...')
+        mapping = calibrate(files)
     else:
-        return 0
+        with open(MAP_FILE, encoding='utf-8') as fo:
+            mapping = json.load(fo)
+
+    print_mapping(mapping)
+
+    contract_map = mapping['contract']
+    att_map = mapping['attachment']
+
+    table = []
+    errors = 0
+
+    with open('parse_errors.log', 'w', encoding='utf-8') as log:
+        for fl in files:
+            try:
+                root = etree.parse(os.path.join(working_dir, fl), et_parser).getroot()
+                contracts = [c for c in root if isinstance(c.tag, str)] if root is not None else []
+
+                print(f'Parsing file ... {fl}, number of contracts: {len(contracts)}')
+
+                for i, contract in enumerate(contracts):
+                    elements = elements_in_order(contract)
+                    index = dict(zip(keyed(elements), elements))
+
+                    row = [i]
+                    for field in header[1:-2]:
+                        row.append(clean_text(lookup(index, contract_map.get(field))))
+
+                    row.append(parse_attachments(contract, att_map))
+                    row.append('')  # Dodatky - filled by the amendment download in 03
+
+                    table.append(row)
+
+            except Exception as e:
+                errors += 1
+                print(f'Error parsing {fl}, {repr(e)}')
+                log.write(f'{fl}\t{repr(e)}\n')
+                shutil.copy(os.path.join(working_dir, fl), os.path.join(corrupted_dir, fl))
+
+    pd.DataFrame(table, columns=header).to_csv('CRZ_DB_with_supplements.csv', sep='|')
+    print(f'Done: {len(table)} contracts, {errors} files with errors (see parse_errors.log).')
 
 
-def find_in_list_of_list(mylist, char):
-    for sub_list in mylist:
-
-        found = False
-        if char in sub_list:
-            found = True
-            return mylist.index(sub_list)
-
-    if found is False:
-        return -1
-    # raise ValueError("'{char}' is not in list".format(char = char))
-
-start_index = 0
-
-
-total_index = 0
-att_proceed = False
-
-for fl in files:
-    try:
-        file = ET.parse(working_dir+fl, parser=et_parser)
-        contracts = file.getroot()
-
-        print(f'Parsing file ... {fl}, number of contracts: {len(list(contracts))}')
-
-        if len(list(contracts)) > 0:
-            for i, contract in enumerate(contracts):
-                result_list = []
-                recur_node(contract, operation)
-
-                contract_attachments = []
-                contract_supplements = ""
-
-                if result_list is not None:
-                    # The contract_name field often contained new lines including
-                    # leading and trailing spaces, which is definitely not what we want:
-                    contract_name = str(result_list[5][1]).strip().replace('\n', ' ')
-                    contract_ID   = result_list[2][1]
-
-                    contract_inner_ID = result_list[1][1]
-
-                    # The same situation as above:
-                    contract_purchaser = str(result_list[3][1]).strip().replace('\n', ' ')
-
-                    # The same situation as above:
-                    contract_purchaser_address = str(result_list[22][1]).strip().replace('\n', ' ')
-                    contract_purchaser_ICO = result_list[21][1]
-
-                    # The same situation as above: (2x)
-                    contract_supplier = str(result_list[4][1]).strip().replace('\n', ' ')
-                    contract_supplier_address = str(result_list[20][1]).strip().replace('\n', ' ')
-                    contract_supplier_ICO = result_list[14][1]
-
-                    contract_date_publication = result_list[13][1]
-                    contract_date_signed = result_list[25][1]
-                    contract_date_validity = result_list[7][1]
-                    contract_date_efficiency = result_list[6][1]
-                    contract_date_last_change = result_list[17][1]
-
-                    contract_price_final = result_list[9][1]
-                    contract_price_signed = result_list[8][1]
-
-                    contract_resort = result_list[12][1]
-
-                    contract_type = result_list[24][1]
-                    contract_state = result_list[15][1]
-
-                    att_proceed = False
-                    if find_in_list_of_list(result_list, 'priloha') > -1:
-                        att_proceed = True
-
-                    # Work with attachment sublist, if there are any attachments:
-                    if att_proceed is True:
-                        start_index = find_in_list_of_list(result_list, 'priloha') + 1
-                        # print(start_index)
-                        attachments = result_list[start_index:]
-
-                        if not attachments is None:
-                            print(attachments)
-
-                            # Primary attachment
-                            if len(attachments) >= 3:
-                                if not attachments[0][1] is None:
-                                    contract_attachments.append(attachments[0][1])	# ID of first attachment
-
-                                if not attachments[1][1] is None:
-                                    contract_attachments.append(attachments[1][1])  # name of first attachment
-                                else:
-                                    contract_attachments.append('')
-
-                                if len(attachments) >= 6:
-                                    if not attachments[4][1] is None:
-                                        contract_attachments.append(attachments[4][1])  # Filename of additional attachment
-
-                                        if not attachments[5][1] is None:
-                                            contract_attachments.append(int(attachments[5][1]))  # Size of additional attachment
-                                        else:
-                                            contract_attachments.append(0)
-
-                                        # This link was modified to match the actual semantics in 2021:
-                                        contract_attachments.append("https://www.crz.gov.sk/data/att/" + attachments[4][1]) # Link to additional attachment
-
-                                    if not attachments[6][1] is None:
-                                        contract_attachments.append(attachments[6][1])  # Date of attachment
-
-                                if not attachments[2][1] is None and not attachments[3][1] is None:
-                                    contract_attachments.append(attachments[2][1])  # Filename of base attachment
-                                    contract_attachments.append(int(attachments[3][1]))  # Size of base attachment
-
-                                    # This link was modified to match the actual semantics in 2021:
-                                    contract_attachments.append("https://www.crz.gov.sk/data/att/" + attachments[2][1])  # Link to base attachment
-
-                            # Secondary attachment:
-                            if len(attachments) >= 11:
-                                if not attachments[8][1] is None:
-                                    contract_attachments.append(attachments[8][1])  # ID of second attachment
-
-                                if not attachments[9][1] is None:
-                                    contract_attachments.append(attachments[9][1])  # Name of second attachment
-                                else:
-                                    contract_attachments.append('')
-
-                                if len(attachments) >= 14:
-                                    if not attachments[12][1] is None:
-                                        contract_attachments.append(attachments[12][1])  # Filename of additional attachment
-                                        contract_attachments.append(int(attachments[13][1]))  # Size of additional attachment
-
-                                        # This link was modified to match the actual semantics in 2021:
-                                        contract_attachments.append("https://www.crz.gov.sk/data/att/" + attachments[12][1])  # Link to additional attachment
-
-                                    if not attachments[14][1] is None:
-                                        contract_attachments.append(attachments[14][1])  # Date of attachment
-
-                                if not attachments[10][1] is None and not attachments[11][1] is None:
-                                    contract_attachments.append(attachments[10][1])			# Filename of base attachment
-                                    contract_attachments.append(int(attachments[11][1]))	# Size of base attachment
-
-                                    # This link was modified to match the actual semantics in 2021:
-                                    contract_attachments.append("https://www.crz.gov.sk/data/att/" + attachments[10][1])  # Link to base attachment
-
-                    table.append([total_index,contract_name, contract_ID, contract_inner_ID, contract_purchaser_ICO, contract_purchaser, contract_purchaser_address,
-                                contract_supplier_ICO, contract_supplier, contract_supplier_address, contract_date_publication, contract_date_signed, contract_date_validity, contract_date_efficiency,
-                                contract_date_last_change, contract_price_final, contract_price_signed, contract_resort, contract_type, contract_state, contract_attachments, contract_supplements])
-
-                    total_index = total_index + 1
-
-    except Exception as e:
-        print(f'Error parsing {fl}, {repr(e)}')
-        input()
-        os.system('cp '+working_dir+fl+' '+corrupted_dir+fl)
-
-header = ['Index','Nazov','ID','Inner-ID','Objednavatel_ICO','Objednavatel','Objednavatel_adresa','Dodavatel_ICO','Dodavatel','Dodavatel_adresa',
-            'Datum_zverejnenia','Datum_podpisu','Datum_platnosti','Datum_ucinnosti','Posledna_zmena','Cena_konecna','Cena_podpisana','Rezort','Typ','Stav','Prilohy','Dodatky']
-
-table = np.asarray(table, dtype='object')
-#
-# # Pandas export better to UTF-8 CSV than raw NumPy
-pd.DataFrame(table).to_csv('CRZ_DB_with_supplements.csv', header = header, sep='|')
+if __name__ == '__main__':
+    main()

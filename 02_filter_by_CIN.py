@@ -68,25 +68,30 @@ import math
 # None =			malformed dates were submitted to the function (ValueError)
 #
 def date_is_equal_or_later(date1, date2, level):
-	date_time = [re.split("[\-\ \:]", date1, maxsplit=6), re.split("[\-\ \:]", date2, maxsplit=6)]
+    date_time = [re.split(r"[\-\ \:]", date1, maxsplit=6), re.split(r"[\-\ \:]", date2, maxsplit=6)]
 
-	try:
-		if int(date_time[0][level]) < int(date_time[1][level]):
-			return False
+    try:
+        if int(date_time[0][level]) < int(date_time[1][level]):
+            return False
 
-		elif int(date_time[0][level]) > int(date_time[1][level]):
-			return True
+        elif int(date_time[0][level]) > int(date_time[1][level]):
+            return True
 
-		elif int(date_time[0][level]) == int(date_time[1][level]):
-			if level < 5:
-				level += 1
-				return date_is_equal_or_later(date1, date2, level)
+        elif int(date_time[0][level]) == int(date_time[1][level]):
+            if level < 5:
+                level += 1
+                return date_is_equal_or_later(date1, date2, level)
 
-			else:
-				return True
+            else:
+                return True
 
-	except ValueError:
-		return None
+    except ValueError:
+        return None
+
+    # FIX 2026: dates without time part (or equal up to the last available level)
+    # raised an uncaught IndexError:
+    except IndexError:
+        return True
 
 
 print("Loading contracts database, please wait...")
@@ -96,215 +101,205 @@ print('DB of contracts loaded to memory.')
 print('Filtering relevant contracts')
 number_of_contracts = DB.shape[0]
 
-remove = []
-control_db = []
-discard_counter = 0
-
-j = 0
 input_ok = False
-contract_vol = 0.0    # We want to let the interpreter know that this is a float, not integer.
+contract_vol = 0.0  # We want to let the interpreter know that this is a float, not integer.
 test_date = ""
 
 # Minimum contract financial volume - user input including verification:
 while input_ok is False:
-	query = input("Please enter minimum financial volume of contract to include (leave blank to omit filtering by financial volume): ")
+    query = input(
+        "Please enter minimum financial volume of contract to include (leave blank to omit filtering by financial volume): ")
 
-	try:
-		if query != "":
-			contract_vol = float(query)
+    try:
+        if query != "":
+            contract_vol = float(query)
 
-			if contract_vol < 0:
-				contract_vol = abs(contract_vol)
-				print(f"Negative values are not allowed. Using absolute value of {contract_vol} for input.")
-		else:
-			contract_vol = 0
+            if contract_vol < 0:
+                contract_vol = abs(contract_vol)
+                print(f"Negative values are not allowed. Using absolute value of {contract_vol} for input.")
+        else:
+            contract_vol = 0
 
-		input_ok = True
-	except:
-		print("Invalid input. Try again.")
+        input_ok = True
+    except:
+        print("Invalid input. Try again.")
 
 # The soonest publishing date of a contract - user input including verification:
 input_ok = False
 
 while input_ok is False:
-	query = input("Please enter starting date of contract publishing to include in formats YYYY-MM-DD or YYYY-MM-DD hh:mm:ss (leave blank to omit filtering by date): ")
+    query = input(
+        "Please enter starting date of contract publishing to include in formats YYYY-MM-DD or YYYY-MM-DD hh:mm:ss (leave blank to omit filtering by date): ")
 
-	if not re.search("\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", query) is None:
-		test_date = query
-		input_ok = True
+    if not re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", query) is None:
+        test_date = query
+        input_ok = True
 
-	elif not re.search("\d{4}-\d{2}-\d{2}", query) is None:
-		print("Since no time was entered, assuming 00:00:00 as reference time.")
-		test_date = query + " 00:00:00"
-		input_ok = True
+    elif not re.search(r"\d{4}-\d{2}-\d{2}", query) is None:
+        print("Since no time was entered, assuming 00:00:00 as reference time.")
+        test_date = query + " 00:00:00"
+        input_ok = True
 
-	elif query == "":
-		print("Disabling filtering by date (automatically including all contracts meeting other criteria regardless of date).")
-		test_date = "2011-01-01 00:00:00"
-		input_ok = True
+    elif query == "":
+        print(
+            "Disabling filtering by date (automatically including all contracts meeting other criteria regardless of date).")
+        test_date = "2011-01-01 00:00:00"
+        input_ok = True
 
-	else:
-		print("Invalid input. Try again.")
+    else:
+        print("Invalid input. Try again.")
 
 input_ok = False
 
 while input_ok is False:
-	print("")
-	print("Please select one of the following options:")
-	print("1: Filter by suppliers' CIN only (companies.csv)")
-	print("2: Filter by state administration institution only (resorts.csv)")
-	print("3: Filter by suppliers' CIN and by state administration institusion (both companies.csv and resorts.csv)")
-	print("4: Do not filter by either supplier or resort.")
-	query = input("Your choice: ")
+    print("")
+    print("Please select one of the following options:")
+    print("1: Filter by suppliers' CIN only (companies.csv)")
+    print("2: Filter by state administration institution only (resorts.csv)")
+    print("3: Filter by suppliers' CIN and by state administration institusion (both companies.csv and resorts.csv)")
+    print("4: Do not filter by either supplier or resort.")
+    query = input("Your choice: ")
 
-	if query.isnumeric():
-		if 1 <= int(query) <= 4:
-			input_ok = True
-		else:
-			print("The number must be between 1 and 4.")
-	else:
-		print("The choice must be a number.")
+    if query.isnumeric():
+        if 1 <= int(query) <= 4:
+            input_ok = True
+        else:
+            print("The number must be between 1 and 4.")
+    else:
+        print("The choice must be a number.")
 
 input("Press any key to start the process.")
 
+# ---------------------------------------------------------------------------------------
+# 2026 changes (filter loop below):
+# - Columns are addressed by name instead of position (iloc).
+# - Duplicates: the same contract ID can appear in several daily exports. The original
+#   kept the FIRST occurrence (= oldest version, since files are processed chronologically).
+#   Now the LATEST version per ID is kept (highest Posledna_zmena; ties -> later export).
+# - Minimum financial volume is checked against Cena_konecna (falls back to
+#   Cena_podpisana when Cena_konecna is empty or zero). The original used Cena_podpisana.
+# - IČO comparison is normalised (digits only, padded to 8 places), so leading zeros lost
+#   in Excel-edited companies.csv no longer cause silent misses.
+# - Resort filter works with any number of columns in resorts.csv (was hardcoded to 3).
+# - The "no attachments" check now applies to option 4 as well.
+# - Membership tests use sets (the original list lookups were O(n^2) on the full DB).
+# ---------------------------------------------------------------------------------------
+
+
+def normalise_ico(value):
+    digits = re.sub(r'\D', '', str(value))
+    return digits.zfill(8) if digits else ''
+
+
+def normalise_name(value):
+    return str(value).upper().replace(' ', '')
+
+
+def to_float(value):
+    try:
+        number = float(str(value).replace(',', '.').replace(' ', ''))
+        return None if math.isnan(number) else number
+    except ValueError:
+        return None
+
+
+choice = int(query)
+
 # The companies.csv file contains data about a narrow list of companies
 # and their CINs for CIN-based filtering:
-if int(query) == 1 or int(query) == 3:
-	companies = pd.read_csv('companies.csv', delimiter='|', dtype=str)
-	companies = companies['ICO'].tolist()
-	companies = [str(x) for x in companies]
+if choice in (1, 3):
+    companies = pd.read_csv('companies.csv', delimiter='|', dtype=str)
+    companies = {normalise_ico(x) for x in companies['ICO'].dropna()}
+    companies.discard('')
 
-if int(query) == 2 or int(query) == 3:
-	resorts = pd.read_csv('resorts.csv', delimiter='|', dtype=str)
-	resorts = resorts.to_dict(orient="list")
+if choice in (2, 3):
+    resorts = pd.read_csv('resorts.csv', delimiter='|', dtype=str)
+    resort_names = [normalise_name(x) for col in resorts.columns for x in resorts[col].dropna()]
+    resort_names = [x for x in resort_names if x]
 
-key_count = 0
+# Latest version of every contract ID:
+last_change = pd.to_datetime(DB['Posledna_zmena'], errors='coerce')
+latest_rows = set(
+    DB.assign(_lz=last_change)
+      .sort_values('_lz', kind='stable', na_position='first')
+      .groupby('ID', sort=False)
+      .tail(1)
+      .index
+)
 
-# Scan the dumped DB and remove contracts, in which the supplier does not match any CIN from the provided list (companies.csv):
-for i in range(0, number_of_contracts):
-	percentage = i/number_of_contracts * 100
-	tosslevel = 0
+remove = []
+reasons = {
+    -1: "discarded for non-matching resort.",
+    1: "discarded for non-matching supplier CIN.",
+    2: "discarded for nonexistent attachments.",
+    3: "discarded for low total financial volume.",
+    4: "discarded for being published before threshold date.",
+    5: "discarded for being an older version / duplicate of another record.",
+}
+kept = 0
 
-	print(
-		f"\r{round(percentage, 1):>5}% completed. Item no: {i:>10}, saved: {j:>10} and discarded {discard_counter:>10} of {number_of_contracts:>10}, ID: {str(DB.iloc[i, 3]):>10},"
-		f"name: {str(DB.iloc[i, 2]) if len(str(DB.iloc[i, 2])) < 50 else str(DB.iloc[i, 2])[:46] + '...'}".ljust(171), end=" -> "
-	)
+for i, (row_index, row) in enumerate(DB.iterrows()):
+    percentage = i / number_of_contracts * 100
+    name = str(row['Nazov'])
 
-	# These fields are extracted mainly for the purpose of further filtering or changing output format:
-	attachments = str(DB.iloc[i, 21])
-	price = str(DB.iloc[i, 17])
-	publishing_date = str(DB.iloc[i, 11])
+    print(
+        f"\r{round(percentage, 1):>5}% completed. Item no: {i:>10}, saved: {kept:>10} and discarded {len(remove):>10} of {number_of_contracts:>10}, ID: {str(row['ID']):>10},"
+        f"name: {name if len(name) < 50 else name[:46] + '...'}".ljust(171),
+        end=" -> "
+    )
 
-	if 1 <= int(query) <= 3:
-		if int(query) % 2 > 0:
-			# If CIN is not in companies database, remove the record:
-			if not(str(DB.iloc[i, 8]).replace(" ","") in companies):
-				remove.append(i)
-				tosslevel = 1
+    tosslevel = 0
+    attachments = str(row['Prilohy'])
 
-		if 2 <= int(query) <= 3:
-			key_count = 0
-			found = False
+    if choice in (1, 3) and normalise_ico(row['Dodavatel_ICO']) not in companies:
+        tosslevel = 1
 
-			for key in resorts.keys():
-				for name in resorts[key]:
-					if not str(name) == "nan":
-						if name.upper().replace(" ","") in str(DB.iloc[i, 6]).upper().replace(" ",""):
-							found = True
-							break
+    if tosslevel == 0 and choice in (2, 3):
+        purchaser = normalise_name(row['Objednavatel'])
+        if not any(r in purchaser for r in resort_names):
+            tosslevel = -1
 
-				if found is False:
-					if key_count < 2:
-						key_count += 1
-					else:
-						remove.append(i)
-						tosslevel = -1
-						key_count = 0
-						break
-				else:
-					break
+    if tosslevel == 0 and (attachments in ('[]', '', 'nan') or 'https://' not in attachments):
+        tosslevel = 2
 
+    if tosslevel == 0:
+        price = to_float(row['Cena_konecna'])
+        if not price:
+            price = to_float(row['Cena_podpisana'])
 
-		if attachments == '[]' or attachments == '' or 'https://' not in attachments:
-			remove.append(i)
-			tosslevel = 2
+        # If price is missing or gibberish, the contract is excluded by default:
+        if price is None or price < contract_vol:
+            tosslevel = 3
 
-	# Here we also check minimum financial volume and delete duplicates:
-	if tosslevel == 0:
-		# Check for minimum financial volume:
-		try:
-			if float(price) < contract_vol:
-				remove.append(i)
-				tosslevel = 3
+    if tosslevel == 0 and test_date != "":
+        if date_is_equal_or_later(str(row['Datum_zverejnenia']), test_date, 0) is not True:
+            tosslevel = 4
 
-		# If price is some gibberish, we exclude such contract by default:
-		except ValueError:
-			remove.append(i)
-			tosslevel = 3
+    if tosslevel == 0 and row_index not in latest_rows:
+        tosslevel = 5
 
-		# Filtering by date, if desired:
-		if tosslevel == 0:
-			if test_date != "":
-				if date_is_equal_or_later(publishing_date, test_date, 0) is False or date_is_equal_or_later(publishing_date, test_date, 0) is None:
-					remove.append(i)
-					tosslevel = 4
-
-		# If the contract passed all the above tests, we check, whether it is a duplicate
-		# of any already added contract or not:
-		if tosslevel == 0:
-			contract_ID = str(DB.iloc[i, 3])
-			contract_name = str(DB.iloc[i, 2]).strip().replace('\n', ' ')
-
-			# Contract already in control DB, toss out:
-			if [contract_name, contract_ID] in control_db:
-				remove.append(i)
-				tosslevel = 5
-
-			# Contract not in control DB, we let it in, but add it to the control DB as well.
-			else:
-				control_db.append([])
-				control_db[j].append(contract_name)
-				control_db[j].append(contract_ID)
-				j += 1
-
-	if tosslevel == 0:
-		print("saved in target database.")
-
-		# Loop through  particular items in a row and replace new lines with spaces.
-		# This is only valid for columns before the one containing attachment info.
-		for k in range(1, 19):
-			if type(DB.iloc[i, k]) == str:
-				DB.iloc[i, k] = DB.iloc[i, k].strip().replace('\n', ' ')
-
-	elif tosslevel == -1:
-		print("discarded for non-matching resort.", end="")
-
-	elif tosslevel == 1:
-		print("discarded for non-matching supplier CIN.")
-
-	elif tosslevel == 2:
-		print("discarded for nonexistent attachments.")
-
-	elif tosslevel == 3:
-		print("discarded for low total financial volume.")
-
-	elif tosslevel == 4:
-		print("discarded for being published before threshold date.")
-
-	elif tosslevel == 5:
-		print("discarded for being a duplicate of another record.")
-
-	if tosslevel != 0:
-		discard_counter += 1
+    if tosslevel == 0:
+        kept += 1
+        print("saved in target database.")
+    else:
+        remove.append(row_index)
+        print(reasons[tosslevel])
 
 print('')
-print('Found relevant: ', number_of_contracts - discard_counter,' out of ',number_of_contracts)
+print('Found relevant: ', kept, ' out of ', number_of_contracts)
 
 # Clean irrelevant
-DB_clean = DB.drop(DB.index[remove])
+DB_clean = DB.drop(index=remove)
 
-# Produce the rest
-header = ['Nazov','ID','Inner-ID','Objednavatel_ICO','Objednavatel','Objednavatel_adresa','Dodavatel_ICO','Dodavatel','Dodavatel_adresa',
-			'Datum_zverejnenia','Datum_podpisu','Datum_platnosti','Datum_ucinnosti','Posledna_zmena','Cena_konecna','Cena_podpisana','Rezort','Typ','Stav','Prilohy','Dodatky']
+# Replace new lines with spaces in the metadata columns:
+text_columns = ['Nazov', 'Objednavatel', 'Objednavatel_adresa', 'Dodavatel', 'Dodavatel_adresa']
+for col in text_columns:
+    DB_clean[col] = DB_clean[col].str.strip().str.replace('\n', ' ', regex=False)
 
-DB_clean.iloc[:,2:].to_csv('CRZ_DB_clean.csv', header = header, sep='|')
+# Produce the rest (same column layout as before, so 03 and 04 keep working):
+header = ['Nazov', 'ID', 'Inner-ID', 'Objednavatel_ICO', 'Objednavatel', 'Objednavatel_adresa', 'Dodavatel_ICO',
+          'Dodavatel', 'Dodavatel_adresa',
+          'Datum_zverejnenia', 'Datum_podpisu', 'Datum_platnosti', 'Datum_ucinnosti', 'Posledna_zmena', 'Cena_konecna',
+          'Cena_podpisana', 'Rezort', 'Typ', 'Stav', 'Prilohy', 'Dodatky']
+
+DB_clean[header].reset_index(drop=True).to_csv('CRZ_DB_clean.csv', sep='|')
